@@ -11,6 +11,8 @@
     .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -CaseId IR-001
 .EXAMPLE
     .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs -Format TXT
+.EXAMPLE
+    .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -ShadowCopy -EncryptToCertificate .\triage.cer
 #>
 [CmdletBinding()]
 param(
@@ -23,6 +25,9 @@ param(
     [string[]]$ArchiveDirectory,
     [switch]$SkipArchives,
     [switch]$NoMessage,
+    [switch]$NoEvtx,
+    [switch]$ShadowCopy,
+    [string]$EncryptToCertificate,
     [switch]$NoCompress,
     # Zipping is now the default. -Compress is still accepted for older commands.
     [switch]$Compress
@@ -108,6 +113,21 @@ function Get-EventCount($Source, $PathType) {
     $session.GetLogInformation($Source, $PathType).RecordCount
 }
 
+function Save-NativeEventLog([string]$Source, [bool]$IsLive, [string]$Destination) {
+    # Archives are closed files and are copied byte for byte. Live channels are
+    # exported by the event log service, which can include events newer than
+    # the rendered export.
+    if (-not $IsLive) {
+        [IO.File]::Copy($Source, $Destination, $false)
+        return
+    }
+    $ErrorActionPreference = 'Continue'
+    $output = & wevtutil.exe epl $Source $Destination 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw ('wevtutil exited with {0}: {1}' -f $LASTEXITCODE, ($output | Out-String).Trim())
+    }
+}
+
 function Open-EventReader($Source, $PathType) {
     $query = [System.Diagnostics.Eventing.Reader.EventLogQuery]::new($Source, $PathType, '*')
     $query.ReverseDirection = $false
@@ -169,6 +189,7 @@ function Export-EventSource($Root, $Spec, [int]$Index) {
     $result.SkippedRecords = 0L
     $result.FirstRecordID = $null
     $result.LastRecordID = $null
+    $result.EvtxError = $null
     $stem = if ($isLive) { $Spec.Source } else { [IO.Path]::GetFileNameWithoutExtension($Spec.Source) }
     $stem = $stem -replace '[^A-Za-z0-9_.-]', '_'
     $base = 'EventLogs/{0:D5}-{1}' -f $Index, $stem.Substring(0, [Math]::Min(95, $stem.Length))
@@ -258,8 +279,65 @@ function Export-EventSource($Root, $Spec, [int]$Index) {
         }
         $result.FinishedUTC = Get-UtcTimestamp
     }
+    # Keep a native copy for EVTX tools. A failure here leaves the rendered
+    # export in place and is reported separately.
+    if (-not $NoEvtx -and $result.Status -ne 'Empty') {
+        $native = "$base.evtx"
+        $nativePath = Join-Path $Root $native
+        try {
+            Save-NativeEventLog $Spec.Source $isLive $nativePath
+            $paths += $native
+        } catch {
+            $result.EvtxError = $_.Exception.Message
+            if (Test-Path -LiteralPath $nativePath) { Remove-Item -LiteralPath $nativePath -Force }
+        }
+    }
     foreach ($path in $paths) { $result.Files += Get-EvidenceFile $Root $path }
     return $result
+}
+
+function ConvertTo-UtcText($Value) {
+    if ($Value -is [DateTime]) { $Value.ToUniversalTime().ToString('o') }
+}
+
+function Get-TriageUserProfiles {
+    # Ordinary user profiles. Names are made safe and unique for use in paths.
+    $seen = @{}
+    foreach ($entry in @(Get-CimInstance Win32_UserProfile)) {
+        if ($entry.Special -or -not $entry.LocalPath) { continue }
+        $name = ([IO.Path]::GetFileName($entry.LocalPath.TrimEnd('\'))) -replace '[^A-Za-z0-9_.-]', '_'
+        if (-not $name -or $seen.ContainsKey($name)) { $name = "$name-$($entry.SID)" }
+        $seen[$name] = $true
+        [ordered]@{ SID = $entry.SID; Path = $entry.LocalPath; Loaded = [bool]$entry.Loaded; Name = $name }
+    }
+}
+
+function Get-RegistryHiveRoots {
+    # HKLM and every user hive loaded now. Hives of signed-out users are not
+    # loaded, so their keys appear only in the saved NTUSER.DAT files.
+    'HKEY_LOCAL_MACHINE'
+    foreach ($key in @(Get-ChildItem -LiteralPath 'Registry::HKEY_USERS')) {
+        if ($key.PSChildName -notlike '*_Classes') { "HKEY_USERS\$($key.PSChildName)" }
+    }
+}
+
+function Get-RegistryValueRows([string]$Path) {
+    $key = Get-Item -LiteralPath "Registry::$Path" -ErrorAction SilentlyContinue
+    if (-not $key) { return }
+    foreach ($name in $key.GetValueNames()) {
+        $value = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+        [ordered]@{ Key = $Path; Name = $name; Value = (@($value) -join '; ') }
+    }
+}
+
+function Get-FileRow([IO.FileInfo]$File) {
+    $hash = $null
+    try { $hash = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash }
+    catch { Write-Error -ErrorRecord $_ }
+    [ordered]@{
+        Path = $File.FullName; Bytes = $File.Length; SHA256 = $hash
+        CreatedUTC = ConvertTo-UtcText $File.CreationTimeUtc; ModifiedUTC = ConvertTo-UtcText $File.LastWriteTimeUtc
+    }
 }
 
 function Get-SnapshotPlan {
@@ -295,7 +373,35 @@ function Get-SnapshotPlan {
             Get-CimInstance Win32_OperatingSystem | Select-Object CSName, Caption, Version, BuildNumber, OSArchitecture,
                 @{n='BootUTC';e={$_.LastBootUpTime.ToUniversalTime().ToString('o')}}
         }
+        ProcessImages = {
+            # Hash and check the signature of each running executable once.
+            $byPath = [ordered]@{}
+            foreach ($process in @(Get-CimInstance Win32_Process)) {
+                if (-not $process.ExecutablePath) { continue }
+                if (-not $byPath.Contains($process.ExecutablePath)) { $byPath[$process.ExecutablePath] = [Collections.Generic.List[int]]::new() }
+                $byPath[$process.ExecutablePath].Add([int]$process.ProcessId)
+            }
+            foreach ($path in $byPath.Keys) {
+                try {
+                    $row = Get-FileRow ([IO.FileInfo]$path)
+                    $signature = Get-AuthenticodeSignature -LiteralPath $path
+                    $row.ProcessIds = $byPath[$path].ToArray()
+                    $row.SignatureStatus = [string]$signature.Status
+                    $row.Signer = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject }
+                    $row.IsOSBinary = $signature.IsOSBinary
+                    $row
+                } catch { Write-Error -ErrorRecord $_ }
+            }
+        }
+        SmbSessions = { Get-SmbSession | Select-Object ClientComputerName, ClientUserName, Dialect, NumOpens, SecondsExists, SecondsIdle }
+        SmbOpenFiles = { Get-SmbOpenFile | Select-Object ClientComputerName, ClientUserName, Path, ShareRelativePath }
+        SmbConnections = { Get-SmbConnection | Select-Object ServerName, ShareName, UserName, Dialect, NumOpens }
+        SmbShares = {
+            Get-SmbShare | Select-Object Name, Path, Description, ScopeName, CurrentUsers,
+                @{n='ShareType';e={[string]$_.ShareType}}, @{n='Special';e={[bool]$_.Special}}
+        }
         Services = { Get-CimInstance Win32_Service | Select-Object Name, DisplayName, State, StartMode, StartName, ProcessId, PathName }
+        Drivers = { Get-CimInstance Win32_SystemDriver | Select-Object Name, DisplayName, State, StartMode, ServiceType, PathName }
         ScheduledTasks = {
             Get-ScheduledTask | ForEach-Object {
                 [ordered]@{
@@ -305,6 +411,69 @@ function Get-SnapshotPlan {
             }
         }
         Startup = { Get-CimInstance Win32_StartupCommand | Select-Object Name, Location, Command, User }
+        RunKeys = {
+            # Read the keys directly. Win32_StartupCommand skips some of them.
+            $keys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce',
+                'SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnceEx', 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run',
+                'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+            foreach ($root in @(Get-RegistryHiveRoots)) {
+                foreach ($key in $keys) { Get-RegistryValueRows "$root\$key" }
+            }
+            Get-RegistryValueRows 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' |
+                Where-Object { $_.Name -in 'Shell','Userinit','Taskman','AppSetup' }
+        }
+        StartupFolders = {
+            $folders = @(Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\StartUp')
+            foreach ($user in @(Get-TriageUserProfiles)) {
+                $folders += Join-Path $user.Path 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'
+            }
+            foreach ($folder in $folders) {
+                if (-not [IO.Directory]::Exists($folder)) { continue }
+                foreach ($file in @(Get-ChildItem -LiteralPath $folder -File -Force)) { Get-FileRow $file }
+            }
+        }
+        WmiPersistence = {
+            foreach ($class in '__EventFilter','__EventConsumer','__FilterToConsumerBinding') {
+                foreach ($item in @(Get-CimInstance -Namespace root/subscription -ClassName $class)) {
+                    $row = [ordered]@{ Class = $item.CimClass.CimClassName }
+                    foreach ($name in 'Name','Query','QueryLanguage','EventNamespace','CommandLineTemplate','ExecutablePath',
+                        'WorkingDirectory','ScriptingEngine','ScriptFileName','ScriptText','Filter','Consumer','CreatorSID') {
+                        $property = $item.CimInstanceProperties[$name]
+                        if ($property -and $null -ne $property.Value) {
+                            $value = $property.Value
+                            if ($value -is [byte[]]) {
+                                try { $value = [Security.Principal.SecurityIdentifier]::new($value, 0).Value } catch { $value = [Convert]::ToBase64String($value) }
+                            }
+                            $row[$name] = [string]$value
+                        }
+                    }
+                    $row
+                }
+            }
+        }
+        BitsJobs = {
+            Get-BitsTransfer -AllUsers | ForEach-Object {
+                [ordered]@{
+                    DisplayName = $_.DisplayName; Description = $_.Description; JobState = [string]$_.JobState
+                    TransferType = [string]$_.TransferType; Owner = $_.OwnerAccount; CreatedUTC = ConvertTo-UtcText $_.CreationTime
+                    Files = @($_.FileList | Select-Object RemoteName, LocalName)
+                }
+            }
+        }
+        InstalledSoftware = {
+            $keys = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'
+            foreach ($root in @(Get-RegistryHiveRoots)) {
+                foreach ($key in $keys) {
+                    foreach ($entry in @(Get-ChildItem -LiteralPath "Registry::$root\$key" -ErrorAction SilentlyContinue)) {
+                        $row = [ordered]@{ Key = "$root\$key\$($entry.PSChildName)" }
+                        foreach ($name in 'DisplayName','DisplayVersion','Publisher','InstallDate','InstallLocation','UninstallString') {
+                            $row[$name] = $entry.GetValue($name)
+                        }
+                        $row
+                    }
+                }
+            }
+        }
         LocalUsers = { Get-CimInstance Win32_UserAccount -Filter 'LocalAccount=True' | Select-Object Name, SID, Disabled, Lockout }
         LocalGroups = { Get-CimInstance Win32_Group -Filter 'LocalAccount=True' | Select-Object Name, SID }
         UserProfiles = { Get-CimInstance Win32_UserProfile | Select-Object LocalPath, SID, Loaded, Special }
@@ -364,13 +533,229 @@ function Export-Snapshot($Root, $Name, [scriptblock]$Collect) {
     return $result
 }
 
+function Copy-ArtifactFile([string]$Source, [string]$Root, [string]$RelativePath) {
+    # Copy without overwriting and keep the source times on the copy so that
+    # the ZIP carries them. The manifest records them as well.
+    $target = Join-Path $Root $RelativePath
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    $info = [IO.FileInfo]::new($Source)
+    $created = $info.CreationTimeUtc
+    $modified = $info.LastWriteTimeUtc
+    [IO.File]::Copy($Source, $target, $false)
+    try { [IO.File]::SetLastWriteTimeUtc($target, $modified) } catch { }
+    [ordered]@{
+        Path = $RelativePath; SourcePath = $Source
+        SourceCreatedUTC = ConvertTo-UtcText $created; SourceModifiedUTC = ConvertTo-UtcText $modified
+    }
+}
+
+function Copy-ArtifactDirectory([string]$Source, [string]$Filter, [string]$Root, [string]$RelativePath, [switch]$Recurse) {
+    # A missing folder is normal, for example a user who never ran PowerShell.
+    if (-not [IO.Directory]::Exists($Source)) { return }
+    $prefix = $Source.TrimEnd('\', '/')
+    foreach ($file in @(Get-ChildItem -LiteralPath $Source -File -Force -Filter $Filter -Recurse:$Recurse)) {
+        $relative = $file.FullName.Substring($prefix.Length).TrimStart('\', '/') -replace '\\', '/'
+        try { Copy-ArtifactFile $file.FullName $Root "$RelativePath/$relative" }
+        catch { Write-Error -ErrorRecord $_ }
+    }
+}
+
+function Save-RegistryHive([string]$Key, [string]$Root, [string]$RelativePath) {
+    # reg save reads hives that Windows keeps open, including loaded user hives.
+    $target = Join-Path $Root $RelativePath
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    $ErrorActionPreference = 'Continue'
+    $output = & reg.exe save $Key $target /y 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+        throw ('reg save {0} exited with {1}: {2}' -f $Key, $LASTEXITCODE, ($output | Out-String).Trim())
+    }
+    [ordered]@{ Path = $RelativePath; SourcePath = $Key; SourceCreatedUTC = $null; SourceModifiedUTC = $null }
+}
+
+function New-TriageShadowCopy {
+    $volume = "$env:SystemDrive\"
+    $created = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $volume; Context = 'ClientAccessible' }
+    if ($created.ReturnValue -ne 0) { throw "Shadow copy of $volume failed with code $($created.ReturnValue)." }
+    $instance = Get-CimInstance Win32_ShadowCopy -Filter "ID='$($created.ShadowID)'"
+    if (-not $instance) { throw "Shadow copy $($created.ShadowID) was created but could not be found." }
+    [ordered]@{ Id = $created.ShadowID; Device = $instance.DeviceObject.TrimEnd('\'); Instance = $instance }
+}
+
+function Remove-TriageShadowCopy($Shadow) {
+    Remove-CimInstance -InputObject $Shadow.Instance
+}
+
+function Get-ArtifactPlan {
+    # Each step receives the evidence root and its own folder, returns one
+    # entry per saved file, and reports item failures without stopping.
+    $plan = [ordered]@{
+        Registry = {
+            param($Root, $Base)
+            foreach ($hive in 'SYSTEM','SOFTWARE','SAM','SECURITY') {
+                try { Save-RegistryHive "HKLM\$hive" $Root "$Base/$hive" } catch { Write-Error -ErrorRecord $_ }
+            }
+            $users = @()
+            try { $users = @(Get-TriageUserProfiles) } catch { Write-Error -ErrorRecord $_ }
+            foreach ($user in $users) {
+                $folder = "$Base/Users/$($user.Name)"
+                if ($user.Loaded) {
+                    # Hives of signed-in users are locked, so save them from the registry.
+                    try { Save-RegistryHive "HKU\$($user.SID)" $Root "$folder/NTUSER.DAT" } catch { Write-Error -ErrorRecord $_ }
+                    if (Test-Path -LiteralPath "Registry::HKEY_USERS\$($user.SID)_Classes") {
+                        try { Save-RegistryHive "HKU\$($user.SID)_Classes" $Root "$folder/UsrClass.dat" } catch { Write-Error -ErrorRecord $_ }
+                    }
+                    continue
+                }
+                # Hives of signed-out users are closed files. Keep their transaction logs.
+                foreach ($pair in @(
+                    @('', 'NTUSER.DAT*'),
+                    @('AppData\Local\Microsoft\Windows', 'UsrClass.dat*')
+                )) {
+                    $source = if ($pair[0]) { Join-Path $user.Path $pair[0] } else { $user.Path }
+                    if (-not [IO.Directory]::Exists($source)) { continue }
+                    foreach ($file in @(Get-ChildItem -LiteralPath $source -File -Force -Filter $pair[1])) {
+                        try { Copy-ArtifactFile $file.FullName $Root "$folder/$($file.Name)" } catch { Write-Error -ErrorRecord $_ }
+                    }
+                }
+            }
+        }
+        Prefetch = {
+            param($Root, $Base)
+            Copy-ArtifactDirectory (Join-Path $env:SystemRoot 'Prefetch') '*.pf' $Root $Base
+        }
+        PowerShellHistory = {
+            param($Root, $Base)
+            foreach ($user in @(Get-TriageUserProfiles)) {
+                $source = Join-Path $user.Path 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine'
+                Copy-ArtifactDirectory $source '*.txt' $Root "$Base/$($user.Name)"
+            }
+        }
+        RecentFiles = {
+            # LNK files and jump lists, including AutomaticDestinations and CustomDestinations.
+            param($Root, $Base)
+            foreach ($user in @(Get-TriageUserProfiles)) {
+                $source = Join-Path $user.Path 'AppData\Roaming\Microsoft\Windows\Recent'
+                Copy-ArtifactDirectory $source '*' $Root "$Base/$($user.Name)" -Recurse
+            }
+        }
+    }
+    if ($ShadowCopy) {
+        $plan.ShadowCopy = {
+            # Files that Windows keeps locked. The shadow copy is removed afterwards.
+            param($Root, $Base)
+            $shadow = New-TriageShadowCopy
+            try {
+                foreach ($relative in 'Windows\AppCompat\Programs\Amcache.hve', 'Windows\AppCompat\Programs\Amcache.hve.LOG1',
+                    'Windows\AppCompat\Programs\Amcache.hve.LOG2', 'Windows\System32\sru\SRUDB.dat') {
+                    $source = "$($shadow.Device)\$relative"
+                    if (-not [IO.File]::Exists($source)) { continue }
+                    try { Copy-ArtifactFile $source $Root "$Base/$([IO.Path]::GetFileName($relative))" } catch { Write-Error -ErrorRecord $_ }
+                }
+            } finally { Remove-TriageShadowCopy $shadow }
+        }
+    }
+    $plan
+}
+
+function Export-Artifact($Root, $Name, [scriptblock]$Collect) {
+    $result = New-SourceResult 'Artifact' $Name
+    $result.ErrorCount = 0
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $Collect $Root "Artifacts/$Name" 2>&1)
+        $ErrorActionPreference = 'Stop'
+    } catch {
+        $ErrorActionPreference = 'Stop'
+        $result.Status = 'Failed'
+        $result.Error = $_.Exception.Message
+        $result.ErrorCount = 1
+        $result.FinishedUTC = Get-UtcTimestamp
+        return $result
+    }
+    $errors = @($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
+    $items = @($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
+    if ($errors.Count) {
+        $result.ErrorCount = $errors.Count
+        $result.Error = (@($errors | ForEach-Object { $_.Exception.Message } | Select-Object -Unique -First 5)) -join ' / '
+    }
+    foreach ($item in $items) {
+        $file = Get-EvidenceFile $Root $item.Path
+        foreach ($key in 'SourcePath','SourceCreatedUTC','SourceModifiedUTC') { $file[$key] = $item[$key] }
+        $result.Files += $file
+    }
+    $result.Records = $items.Count
+    $result.Status = if ($items.Count -and $errors.Count) { 'Partial' } elseif ($errors.Count) { 'Failed' } elseif ($items.Count) { 'Collected' } else { 'Empty' }
+    $result.FinishedUTC = Get-UtcTimestamp
+    return $result
+}
+
+function Get-EncryptionCertificate([string]$Path) {
+    $resolved = (Resolve-Path -LiteralPath $Path).ProviderPath
+    $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($resolved)
+    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($certificate)
+    if (-not $rsa) { throw 'The encryption certificate must hold an RSA public key.' }
+    if ($rsa.ExportParameters($false).Modulus.Length * 8 -lt 2048) { throw 'The encryption certificate key must be at least 2048 bits.' }
+    $certificate
+}
+
+function Protect-TriageFile([string]$Path, [string]$Destination, $Certificate) {
+    # Format: "TRIAGE01", thumbprint, RSA-OAEP-SHA256 wrapped keys, IV,
+    # AES-256-CBC ciphertext, then HMAC-SHA256 over everything before it.
+    # Unprotect-TriageArchive.ps1 reverses it.
+    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($Certificate)
+    $keys = [byte[]]::new(64)
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $aes = [Security.Cryptography.Aes]::Create()
+    $hmac = $output = $plain = $null
+    try {
+        $random.GetBytes($keys)
+        $wrapped = $rsa.Encrypt($keys, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+        $aes.KeySize = 256
+        $aes.Mode = [Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [Security.Cryptography.PaddingMode]::PKCS7
+        $aes.Key = [byte[]]$keys[0..31]
+        $aes.GenerateIV()
+        $hmac = [Security.Cryptography.HMACSHA256]::new([byte[]]$keys[32..63])
+        $thumbprint = [Text.Encoding]::ASCII.GetBytes($Certificate.Thumbprint)
+        $header = [IO.MemoryStream]::new()
+        $writer = [IO.BinaryWriter]::new($header)
+        $writer.Write([Text.Encoding]::ASCII.GetBytes('TRIAGE01'))
+        $writer.Write([int]$thumbprint.Length); $writer.Write($thumbprint)
+        $writer.Write([int]$wrapped.Length); $writer.Write($wrapped)
+        $writer.Write($aes.IV)
+        $writer.Flush()
+        $output = [IO.FileStream]::new($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        # The MAC stream passes bytes through unchanged while hashing them.
+        $mac = [Security.Cryptography.CryptoStream]::new($output, $hmac, [Security.Cryptography.CryptoStreamMode]::Write)
+        $bytes = $header.ToArray()
+        $mac.Write($bytes, 0, $bytes.Length)
+        $cipher = [Security.Cryptography.CryptoStream]::new($mac, $aes.CreateEncryptor(), [Security.Cryptography.CryptoStreamMode]::Write)
+        $plain = [IO.File]::OpenRead($Path)
+        $plain.CopyTo($cipher)
+        # Flushing the outer stream also finalizes the MAC stream beneath it.
+        $cipher.FlushFinalBlock()
+        $tag = $hmac.Hash
+        $output.Write($tag, 0, $tag.Length)
+        $output.Flush()
+        $cipher.Dispose()
+    } finally {
+        [Array]::Clear($keys, 0, $keys.Length)
+        if ($plain) { $plain.Dispose() }
+        if ($output) { $output.Dispose() }
+        if ($hmac) { $hmac.Dispose() }
+        $aes.Dispose()
+        $random.Dispose()
+    }
+}
+
 function Save-CollectionReport($Root, $Manifest) {
     $rows = foreach ($item in $Manifest.Results) {
         [pscustomobject]@{
             Type = $item.Kind; Source = $item.Source; Status = $item.Status
             Expected = $item.StartCount; Saved = $item.Records; Skipped = $item.SkippedRecords
             MissingMessages = $item.MissingMessages; FieldErrors = $item.FieldErrors; Files = ($item.Files.Path -join ', ')
-            Notes = (@($item.Error, $item.CountError, $item.ConfigError) | Where-Object { $_ }) -join ' / '
+            Notes = (@($item.Error, $item.CountError, $item.ConfigError, $(if ($item.EvtxError) { "EVTX: $($item.EvtxError)" })) | Where-Object { $_ }) -join ' / '
         }
     }
     $style = @'
@@ -417,12 +802,18 @@ function Invoke-Collection {
         if ($destination.PSDrive.Free -eq 0) { throw 'No free space on destination drive.' }
     }
     if ($NoCompress -and $Compress) { throw 'Choose either -Compress or -NoCompress.' }
+    if ($ShadowCopy -and $Profile -ne 'Full') { throw '-ShadowCopy needs the Full profile.' }
+    $certificate = $null
+    if ($EncryptToCertificate) {
+        if ($NoCompress) { throw 'Encryption applies to the ZIP. Remove -NoCompress.' }
+        $certificate = Get-EncryptionCertificate $EncryptToCertificate
+    }
     # Name the run after the host and UTC start time. Add a counter only if a
     # run from the same second already exists.
     $folder = '{0}-{1}' -f [Environment]::MachineName, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
     $root = Join-Path $destination.FullName $folder
     $suffix = 1
-    while ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath "$root.zip") -or (Test-Path -LiteralPath "$root.zip.partial")) {
+    while (@($root, "$root.zip", "$root.zip.partial", "$root.zip.enc", "$root.zip.enc.partial" | Where-Object { Test-Path -LiteralPath $_ }).Count) {
         $suffix++
         $root = Join-Path $destination.FullName "$folder-$suffix"
     }
@@ -432,12 +823,14 @@ function Invoke-Collection {
     Write-Host "Evidence directory: $root"
     $null = [IO.Directory]::CreateDirectory((Join-Path $root 'EventLogs'))
     $manifest = [ordered]@{
-        Version = '1.0'; ScriptSHA256 = (Get-FileHash -LiteralPath $collectorFile -Algorithm SHA256).Hash
+        Version = '1.1'; ScriptSHA256 = (Get-FileHash -LiteralPath $collectorFile -Algorithm SHA256).Hash
         Computer = [Environment]::MachineName; Operator = $operator; Examiner = $Examiner; CaseId = $CaseId
         PowerShell = $PSVersionTable.PSVersion.ToString(); TimeZone = [TimeZoneInfo]::Local.Id
         StartedUTC = Get-UtcTimestamp; FinishedUTC = $null
         Profile = $Profile; Format = $Format; IncludeMessages = -not $NoMessage
         RequestedChannels = $Channel; ScanArchives = -not $SkipArchives; ExtraArchiveDirectories = $ArchiveDirectory
+        NativeEvtx = -not $NoEvtx; ShadowCopy = [bool]$ShadowCopy
+        EncryptedTo = if ($certificate) { $certificate.Thumbprint }
         Results = [Collections.Generic.List[object]]::new()
     }
     if ($Profile -eq 'Full') {
@@ -448,6 +841,14 @@ function Invoke-Collection {
             $manifest.Results.Add((Export-Snapshot $root $name $plan[$name]))
         }
         Write-Progress 'Capturing system state' -Completed
+        # Copy file artifacts before the event log export starts many processes.
+        $null = [IO.Directory]::CreateDirectory((Join-Path $root 'Artifacts'))
+        $artifacts = Get-ArtifactPlan
+        foreach ($name in $artifacts.Keys) {
+            Write-Progress 'Copying artifacts' -Status $name
+            $manifest.Results.Add((Export-Artifact $root $name $artifacts[$name]))
+        }
+        Write-Progress 'Copying artifacts' -Completed
     }
     $sources = @(Get-EventSources)
     $index = 0
@@ -459,7 +860,7 @@ function Invoke-Collection {
     Write-Progress 'Exporting Windows events' -Completed
     $manifest.FinishedUTC = Get-UtcTimestamp
     $problems = @($manifest.Results | Where-Object {
-        $_.Status -notin 'Collected','Empty' -or $_.ConfigError -or $_.CountError -or $_.FieldErrors
+        $_.Status -notin 'Collected','Empty' -or $_.ConfigError -or $_.CountError -or $_.FieldErrors -or $_.EvtxError
     })
     $manifest.Status = if ($problems.Count) { 'Partial' } else { 'Complete' }
     $manifest.Problems = $problems.Count
@@ -474,6 +875,14 @@ function Invoke-Collection {
         [IO.Compression.ZipFile]::CreateFromDirectory($root, "$zip.partial")
         [IO.File]::Move("$zip.partial", $zip)
         Write-Host "ZIP SHA-256: $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
+        if ($certificate) {
+            # The evidence folder stays in place. Only the transportable ZIP is replaced.
+            $encrypted = "$zip.enc"
+            Protect-TriageFile $zip "$encrypted.partial" $certificate
+            [IO.File]::Move("$encrypted.partial", $encrypted)
+            [IO.File]::Delete($zip)
+            Write-Host "Encrypted ZIP SHA-256: $((Get-FileHash -LiteralPath $encrypted -Algorithm SHA256).Hash)"
+        }
     }
     Write-Host "$($manifest.Status) - $($manifest.EventRecords) events saved, $($problems.Count) sources with errors. See Summary.html."
     if ($problems.Count) { return 2 }
