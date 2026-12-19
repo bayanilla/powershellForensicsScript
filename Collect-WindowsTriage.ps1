@@ -159,7 +159,7 @@ function Convert-EventRecord($Record) {
         $fieldError = $_.Exception.Message
     }
     [ordered]@{
-        TimeCreatedUTC = if ($null -ne $time) { $time.ToUniversalTime().ToString('o') }
+        TimeCreatedUTC = $(if ($null -ne $time) { $time.ToUniversalTime().ToString('o') })
         Computer = $Record.MachineName; Channel = $Record.LogName
         Provider = $Record.ProviderName; EventID = $Record.Id; RecordID = $Record.RecordId
         Level = $Record.Level; ProcessID = $Record.ProcessId; ThreadID = $Record.ThreadId
@@ -830,7 +830,7 @@ function Invoke-Collection {
         Profile = $Profile; Format = $Format; IncludeMessages = -not $NoMessage
         RequestedChannels = $Channel; ScanArchives = -not $SkipArchives; ExtraArchiveDirectories = $ArchiveDirectory
         NativeEvtx = -not $NoEvtx; ShadowCopy = [bool]$ShadowCopy
-        EncryptedTo = if ($certificate) { $certificate.Thumbprint }
+        EncryptedTo = $(if ($certificate) { $certificate.Thumbprint })
         Results = [Collections.Generic.List[object]]::new()
     }
     if ($Profile -eq 'Full') {
