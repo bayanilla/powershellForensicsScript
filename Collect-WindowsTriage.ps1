@@ -749,6 +749,24 @@ function Protect-TriageFile([string]$Path, [string]$Destination, $Certificate) {
     }
 }
 
+function New-EvidenceZip([string]$Source, [string]$Destination) {
+    # ZipFile.CreateFromDirectory in Windows PowerShell 5.1 stores names with
+    # backslashes, which other unzip tools treat as part of the file name.
+    # Write each entry with forward slashes, as the ZIP format requires.
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $prefix = $Source.TrimEnd('\', '/').Length + 1
+    $stream = [IO.FileStream]::new($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in @(Get-ChildItem -LiteralPath $Source -File -Recurse -Force | Sort-Object FullName)) {
+                $name = $file.FullName.Substring($prefix) -replace '\\', '/'
+                $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $name, [IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Save-CollectionReport($Root, $Manifest) {
     $rows = foreach ($item in $Manifest.Results) {
         [pscustomobject]@{
@@ -870,9 +888,8 @@ function Invoke-Collection {
     }
     Save-CollectionReport $root $manifest
     if (-not $NoCompress) {
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = "$root.zip"
-        [IO.Compression.ZipFile]::CreateFromDirectory($root, "$zip.partial")
+        New-EvidenceZip $root "$zip.partial"
         [IO.File]::Move("$zip.partial", $zip)
         Write-Host "ZIP SHA-256: $((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)"
         if ($certificate) {

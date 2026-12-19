@@ -121,6 +121,15 @@ function Test-SyntheticCollection {
     Assert-True ($report.Status -eq 'Partial') 'partial report'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $root INCOMPLETE))) 'finalized directory'
     Assert-True (Test-Path -LiteralPath "$root.zip") 'ZIP created'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead("$root.zip")
+    try {
+        $names = @($archive.Entries | ForEach-Object { $_.FullName })
+        Assert-True (-not ($names -match '\\')) 'ZIP entry names use forward slashes'
+        Assert-True ($names -contains 'Manifest.json' -and $names -contains 'Artifacts/Copies/sub/C.pf') 'ZIP holds nested files'
+        $listed = @($report.Summary.Path) + @($report.Results | ForEach-Object { $_.Files } | ForEach-Object { $_.Path }) + 'Manifest.json'
+        Assert-True ($names.Count -eq $listed.Count) 'ZIP holds exactly the evidence files'
+    } finally { $archive.Dispose() }
     Assert-Hashes $root $report
     $byName = @{}
     foreach ($item in $report.Results) { $byName[$item.Source] = $item }
