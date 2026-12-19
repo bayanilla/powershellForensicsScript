@@ -4,7 +4,8 @@
     Collect local Windows incident-response evidence using built-in Windows tools.
 .DESCRIPTION
     Run from an elevated, native Windows PowerShell console. Supply an existing,
-    trusted evidence directory. Each run creates a new folder. Protect the results
+    trusted evidence directory. Each run creates a folder named after the host and
+    UTC time, then a ZIP of it unless -NoCompress is given. Protect the results
     as sensitive data. See README.md for coverage, limitations and validation.
 .EXAMPLE
     .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -CaseId IR-001
@@ -22,6 +23,8 @@ param(
     [string[]]$ArchiveDirectory,
     [switch]$SkipArchives,
     [switch]$NoMessage,
+    [switch]$NoCompress,
+    # Zipping is now the default. -Compress is still accepted for older commands.
     [switch]$Compress
 )
 
@@ -277,7 +280,15 @@ function Get-SnapshotPlan {
         Routes = { Get-NetRoute | Select-Object InterfaceIndex, DestinationPrefix, NextHop, RouteMetric }
         Addresses = { Get-NetIPAddress | Select-Object InterfaceIndex, InterfaceAlias, IPAddress, PrefixLength }
         Sessions = {
+            # Win32_LogonSession has no account name. Join it to Win32_LoggedOnUser.
+            $accounts = @{}
+            foreach ($link in @(Get-CimInstance Win32_LoggedOnUser)) {
+                $id = [string]$link.Dependent.LogonId
+                if (-not $accounts.ContainsKey($id)) { $accounts[$id] = [Collections.Generic.List[string]]::new() }
+                $accounts[$id].Add(('{0}\{1}' -f $link.Antecedent.Domain, $link.Antecedent.Name))
+            }
             Get-CimInstance Win32_LogonSession | Select-Object LogonId, LogonType, AuthenticationPackage,
+                @{n='Accounts';e={ $id = [string]$_.LogonId; if ($accounts.ContainsKey($id)) { $accounts[$id] -join '; ' } }},
                 @{n='StartedUTC';e={ if ($_.StartTime) { $_.StartTime.ToUniversalTime().ToString('o') } }}
         }
         OperatingSystem = {
@@ -305,17 +316,40 @@ function Get-SnapshotPlan {
             Get-MpThreatDetection | Select-Object ThreatID, Resources, ActionSuccess, ProcessName,
                 @{n='DetectedUTC';e={ if ($_.InitialDetectionTime) { $_.InitialDetectionTime.ToUniversalTime().ToString('o') } }}
         }
-        FirewallProfiles = { Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, LogFileName }
-        Hosts = { Get-Content -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts') }
+        FirewallProfiles = {
+            # Windows PowerShell 5.1 writes enums as numbers. Keep their names.
+            Get-NetFirewallProfile | Select-Object Name, @{n='Enabled';e={[string]$_.Enabled}},
+                @{n='DefaultInboundAction';e={[string]$_.DefaultInboundAction}},
+                @{n='DefaultOutboundAction';e={[string]$_.DefaultOutboundAction}}, LogFileName
+        }
+        # Get-Content adds PSPath, PSDrive and other properties that 5.1 would serialize.
+        Hosts = { [IO.File]::ReadAllLines((Join-Path $env:SystemRoot 'System32\drivers\etc\hosts')) }
     }
 }
 
 function Export-Snapshot($Root, $Name, [scriptblock]$Collect) {
     $result = New-SourceResult 'Snapshot' $Name
+    $result.ErrorCount = 0
     try {
-        $values = @(& $Collect)
+        # Keep the rows that were read when individual items fail, and record
+        # the errors. A terminating error still fails the whole snapshot.
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $Collect 2>&1)
+        $ErrorActionPreference = 'Stop'
+        $errors = @($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
+        $values = @($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
+        if ($errors.Count) {
+            $result.ErrorCount = $errors.Count
+            $result.Error = (@($errors | ForEach-Object { $_.Exception.Message } | Select-Object -Unique -First 5)) -join ' / '
+        }
+        if ($errors.Count -and -not $values.Count) {
+            $result.Status = 'Failed'
+            $result.FinishedUTC = Get-UtcTimestamp
+            return $result
+        }
         $content = ConvertTo-Json -InputObject $values -Depth 6
     } catch {
+        $ErrorActionPreference = 'Stop'
         $result.Status = 'Failed'
         $result.Error = $_.Exception.Message
         $result.FinishedUTC = Get-UtcTimestamp
@@ -325,7 +359,7 @@ function Export-Snapshot($Root, $Name, [scriptblock]$Collect) {
     [IO.File]::WriteAllText((Join-Path $Root $path), $content, $utf8)
     $result.Files = @(Get-EvidenceFile $Root $path)
     $result.Records = $values.Count
-    $result.Status = if ($values.Count) { 'Collected' } else { 'Empty' }
+    $result.Status = if ($errors.Count) { 'Partial' } elseif ($values.Count) { 'Collected' } else { 'Empty' }
     $result.FinishedUTC = Get-UtcTimestamp
     return $result
 }
@@ -382,9 +416,16 @@ function Invoke-Collection {
         Write-Host ('Destination free space: {0:N2} GiB' -f ($destination.PSDrive.Free / 1GB))
         if ($destination.PSDrive.Free -eq 0) { throw 'No free space on destination drive.' }
     }
-    $runId = [Guid]::NewGuid().ToString('N').Substring(0,8)
-    $folder = '{0}-{1}-{2}' -f [Environment]::MachineName, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), $runId
+    if ($NoCompress -and $Compress) { throw 'Choose either -Compress or -NoCompress.' }
+    # Name the run after the host and UTC start time. Add a counter only if a
+    # run from the same second already exists.
+    $folder = '{0}-{1}' -f [Environment]::MachineName, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
     $root = Join-Path $destination.FullName $folder
+    $suffix = 1
+    while ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath "$root.zip") -or (Test-Path -LiteralPath "$root.zip.partial")) {
+        $suffix++
+        $root = Join-Path $destination.FullName "$folder-$suffix"
+    }
     if ($root.Length -gt 135) { throw 'Use a shorter evidence path for Windows PowerShell compatibility.' }
     $null = New-Item -ItemType Directory -Path $root
     [IO.File]::WriteAllText((Join-Path $root 'INCOMPLETE'), 'Collection did not finalize.', $utf8)
@@ -427,7 +468,7 @@ function Invoke-Collection {
         if ($result.Kind -in 'Channel','Archive') { $manifest.EventRecords += $result.Records }
     }
     Save-CollectionReport $root $manifest
-    if ($Compress) {
+    if (-not $NoCompress) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = "$root.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($root, "$zip.partial")
