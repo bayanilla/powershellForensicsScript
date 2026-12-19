@@ -1,0 +1,101 @@
+name: Windows test run
+on:
+  push:
+    branches: [test/windows-run]
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          [Environment]::OSVersion.VersionString
+          ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+          [Environment]::Is64BitProcess
+      - name: Synthetic tests and System smoke test (Windows PowerShell 5.1)
+        run: .\Test-WindowsTriage.ps1 -WindowsSmoke
+      - name: Full profile with shadow copy and encryption
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = New-Item -ItemType Directory -Path C:\Ev -Force
+          $cert = New-SelfSignedCertificate -Subject 'CN=Triage test' -KeyAlgorithm RSA -KeyLength 3072 -KeyUsage KeyEncipherment, DataEncipherment -CertStoreLocation Cert:\CurrentUser\My
+          $null = Export-Certificate -Cert $cert -FilePath C:\triage.cer
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & .\Collect-WindowsTriage.ps1 -OutputPath C:\Ev -CaseId CI -ShadowCopy -EncryptToCertificate C:\triage.cer `
+              -Channel System,Application,Security,'Microsoft-Windows-PowerShell/Operational','Windows PowerShell'
+          $code = $LASTEXITCODE
+          "Exit code $code after $([int]$sw.Elapsed.TotalSeconds) s"
+          $root = (Get-ChildItem C:\Ev -Directory | Select-Object -First 1).FullName
+          $report = Get-Content -Raw -Encoding UTF8 (Join-Path $root Manifest.json) | ConvertFrom-Json
+          $report.Results | ForEach-Object {
+            [pscustomobject]@{ Kind=$_.Kind; Source=$_.Source; Status=$_.Status; Records=$_.Records; Files=@($_.Files).Count
+              Error = (@($_.Error, $_.EvtxError) | Where-Object { $_ }) -join ' / ' }
+          } | Format-Table -AutoSize -Wrap | Out-String -Width 400
+          # Verify every listed hash
+          $files = @($report.Summary) + @($report.Results | ForEach-Object { $_.Files })
+          foreach ($f in $files) { if ((Get-FileHash -LiteralPath (Join-Path $root $f.Path)).Hash -ne $f.SHA256) { throw "Hash mismatch $($f.Path)" } }
+          "Verified $($files.Count) file hashes"
+          # Native EVTX readable and at least as large as rendered
+          foreach ($r in $report.Results | Where-Object Kind -eq 'Channel') {
+            $evtx = @($r.Files | Where-Object { $_.Path -like '*.evtx' })
+            if ($r.Records -and $evtx) {
+              $n = @(Get-WinEvent -Path (Join-Path $root $evtx[0].Path) -Oldest -ErrorAction SilentlyContinue).Count
+              "{0}: rendered {1}, native {2}" -f $r.Source, $r.Records, $n
+              if ($n -lt $r.Records) { throw "Native EVTX for $($r.Source) has fewer events" }
+            }
+          }
+          # Hives load
+          foreach ($hive in 'SYSTEM','SOFTWARE','SAM','SECURITY') {
+            $p = Join-Path $root "Artifacts\Registry\$hive"
+            & reg.exe load "HKLM\TriageCheck_$hive" $p | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Saved hive $hive does not load" }
+            & reg.exe unload "HKLM\TriageCheck_$hive" | Out-Null
+            "Hive $hive loads"
+          }
+          # Shadow copy removed
+          "Shadow copies left: $(@(Get-CimInstance Win32_ShadowCopy).Count)"
+          # Decrypt and compare
+          if (-not (Test-Path "$root.zip.enc") -or (Test-Path "$root.zip")) { throw 'Expected only the encrypted ZIP' }
+          & .\Unprotect-TriageArchive.ps1 -Path "$root.zip.enc" -Thumbprint $cert.Thumbprint
+          if ($LASTEXITCODE -ne 0) { throw 'Decryption failed' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("$root.zip")
+          "Decrypted ZIP entries: $($zip.Entries.Count); with backslash: $(@($zip.Entries | Where-Object { $_.FullName -like '*\*' }).Count)"
+          if (@($zip.Entries | Where-Object { $_.FullName -like '*\*' }).Count) { $zip.Dispose(); throw 'Backslash in ZIP entry names' }
+          $zip.Dispose()
+          Get-ChildItem (Join-Path $root Snapshots) | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+          Get-ChildItem (Join-Path $root Artifacts) -Directory | ForEach-Object { "{0}: {1} files" -f $_.Name, @(Get-ChildItem $_.FullName -Recurse -File).Count }
+          if ($code -eq 1) { throw 'Collector failed' }
+      - name: Remote runner over localhost WinRM
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Enable-PSRemoting -Force -SkipNetworkProfileCheck | Out-Null
+          $dest = New-Item -ItemType Directory -Path C:\EvRemote -Force
+          $results = & .\Invoke-RemoteTriage.ps1 -ComputerName localhost -Destination C:\EvRemote -EncryptToCertificate C:\triage.cer `
+              -CollectorArguments @{ Profile = 'EventLogs'; Channel = @('System','Application'); SkipArchives = $true }
+          $code = $LASTEXITCODE
+          $results | Format-List | Out-String
+          "Runner exit code $code"
+          "Remote leftovers: $(@(Get-ChildItem C:\Windows\Temp\WindowsTriage -Force -ErrorAction SilentlyContinue).Count)"
+          if ($code -eq 1) { throw 'Remote run failed' }
+      - name: All channels and archives (EventLogs profile)
+        timeout-minutes: 60
+        run: |
+          $out = New-Item -ItemType Directory -Path C:\EvAll -Force
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          & .\Collect-WindowsTriage.ps1 -OutputPath C:\EvAll -Profile EventLogs -NoCompress
+          $code = $LASTEXITCODE
+          "Exit code $code after $([int]$sw.Elapsed.TotalSeconds) s"
+          $root = (Get-ChildItem C:\EvAll -Directory | Select-Object -First 1).FullName
+          $report = Get-Content -Raw -Encoding UTF8 (Join-Path $root Manifest.json) | ConvertFrom-Json
+          $report.Results | Group-Object Status | Select-Object Name, Count | Format-Table | Out-String
+          "Native EVTX failures: $(@($report.Results | Where-Object EvtxError).Count)"
+          $report.Results | Where-Object { $_.Status -notin 'Collected','Empty' -or $_.EvtxError -or $_.CountError -or $_.ConfigError } |
+            Select-Object -First 40 Source, Status, Records, Error, EvtxError, CountError | Format-Table -AutoSize -Wrap | Out-String -Width 400
+          "Size: {0:N1} MB" -f ((Get-ChildItem $root -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          if ($code -eq 1) { throw 'Collector failed' }
