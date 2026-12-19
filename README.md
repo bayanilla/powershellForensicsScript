@@ -53,6 +53,100 @@ An **INCOMPLETE** file or missing **Manifest.json** means collection did not
 finalize. A ZIP failure after finalization leaves the original collection intact.
 A file ending in `.zip.partial` is unfinished.
 
+## Expected output
+
+A Full run prints lines like these. The hashes, counts and names will differ.
+
+```text
+Destination free space: 412.37 GiB
+Evidence directory: E:\Evidence\WS-0142-20261219T184500Z
+Manifest SHA-256: 9F489CEA67621DC17C7BAE5CBC8296B7B8BA26F905922FD27389562667F1351E
+ZIP SHA-256: 39C4DACD5E35D19FEEE175533E2944AB92F122937C56F2274142F23A0007E926
+Partial - 1843207 events saved, 4 sources with errors. See Summary.html.
+```
+
+The first line appears only when Windows reports free space for the drive. The
+ZIP line is absent with `-NoCompress`. The last line starts with `Complete` when
+nothing failed, and the exit code is 0 for Complete and 2 for Partial.
+
+The evidence directory then holds:
+
+```text
+E:\Evidence\
+├── WS-0142-20261219T184500Z\
+│   ├── Manifest.json                 Run details, per-source results and file hashes
+│   ├── Summary.html                  One table row per source, for review offline
+│   ├── Snapshots\                    Full profile only, one JSON array per snapshot
+│   │   ├── Processes.json
+│   │   ├── TCP.json
+│   │   ├── UDP.json
+│   │   ├── DNS.json
+│   │   ├── Neighbors.json
+│   │   ├── Routes.json
+│   │   ├── Addresses.json
+│   │   ├── Sessions.json
+│   │   ├── OperatingSystem.json
+│   │   ├── Services.json
+│   │   ├── ScheduledTasks.json
+│   │   ├── Startup.json
+│   │   ├── LocalUsers.json
+│   │   ├── LocalGroups.json
+│   │   ├── UserProfiles.json
+│   │   ├── Defender.json
+│   │   ├── DefenderDetections.json
+│   │   ├── FirewallProfiles.json
+│   │   └── Hosts.json
+│   └── EventLogs\                    One file per source, numbered in the order read
+│       ├── 00001-Application.jsonl
+│       ├── 00007-HardwareEvents.jsonl
+│       ├── ...
+│       ├── 00412-Microsoft-Windows-PowerShell_Operational.jsonl
+│       ├── ...
+│       ├── 01093-Security.jsonl
+│       ├── 01104-System.jsonl
+│       ├── ...
+│       └── 01187-Archive-Security-2026-12-01-08-15-22-123.jsonl
+└── WS-0142-20261219T184500Z.zip      The same folder, zipped after collection
+```
+
+Live channels come first in alphabetical order, then archives. Characters other
+than letters, digits, `_`, `.` and `-` become `_`, so the channel
+`Microsoft-Windows-PowerShell/Operational` is saved as
+`Microsoft-Windows-PowerShell_Operational`. Numbers have gaps because empty
+channels and channels that could not be read have no file. A snapshot that
+failed outright, such as Defender on a host without it, has no file either.
+`-Format TXT` writes `.txt` files, `-Format JSON` writes `.json` files, and
+`-Format Both` writes a `.jsonl` and a `.txt` file per source. The EventLogs
+profile has no Snapshots folder.
+
+Each line of a `.jsonl` file is one event, shown wrapped here:
+
+```json
+{"TimeCreatedUTC":"2026-12-19T18:32:05.1234567Z","Computer":"WS-0142.corp.example",
+ "Channel":"System","Provider":"Service Control Manager","EventID":7045,"RecordID":48213,
+ "Level":4,"ProcessID":812,"ThreadID":9020,
+ "Message":"A service was installed in the system. ...",
+ "EventData":[{"Name":"ServiceName","Value":"ExampleSvc"},{"Name":"ImagePath","Value":"C:\\Temp\\svc.exe"}],
+ "FieldError":null,"Xml":"<Event xmlns=...>...</Event>"}
+```
+
+Each source has an entry under `Results` in **Manifest.json**:
+
+```json
+{
+  "Kind": "Channel", "Source": "System",
+  "StartedUTC": "2026-12-19T18:46:10.0000000Z", "FinishedUTC": "2026-12-19T18:46:52.0000000Z",
+  "Status": "Collected", "Records": 48213, "Error": null,
+  "Files": [{ "Path": "EventLogs/01104-System.jsonl", "Bytes": 98123456, "SHA256": "..." }],
+  "Enabled": true, "LogPath": "C:\\Windows\\System32\\Winevt\\Logs\\System.evtx", "ConfigError": null,
+  "StartCount": 48213, "CountError": null, "MissingMessages": 0, "FieldErrors": 0,
+  "SkippedRecords": 0, "FirstRecordID": 1, "LastRecordID": 48213
+}
+```
+
+`Status` is one of Collected, Empty, Partial, Denied or Failed. Snapshot entries
+have `Kind` set to `Snapshot` and also carry `ErrorCount`.
+
 ## Options
 
 | Option | Behavior |
