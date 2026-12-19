@@ -1,0 +1,143 @@
+# Windows triage collector
+
+Copy **Collect-WindowsTriage.ps1** to an authorized Windows host. The script targets
+Windows PowerShell 5.1 and built-in Windows components. It needs no third-party
+modules, internet access, or companion files. It performs live triage. Running it
+creates processes and can generate new events on the host.
+
+## First run
+
+Use an elevated 64-bit Windows PowerShell console on a 64-bit machine. Choose a
+short, existing directory on a trusted, access-controlled evidence volume. Replace
+`E:\Evidence` with that directory. Check capacity first. JSON and text can take
+considerably more space than the source logs. Commands, task arguments and
+events can contain passwords, tokens and personal information.
+
+Run a small check on a test machine first.
+
+```powershell
+.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs -Channel System -SkipArchives
+$LASTEXITCODE
+```
+
+For **all registered channels and automatic archives**, run one of these.
+
+```powershell
+# One JSON object per line, one file per source
+.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs
+
+# Human-readable text
+.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs -Format TXT
+```
+
+For **system snapshots followed by all event logs**, use the default Full profile.
+
+```powershell
+.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -CaseId IR-001 -Examiner 'Analyst 1'
+```
+
+Each run creates a fresh host and UTC timestamp directory. Record the printed
+manifest SHA-256 separately in the case notes. Check the exit code immediately
+and review **Summary.html** offline. The script does not upload results.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Requested sources completed without detected collection errors. Check missing messages and scope. |
+| 2 | Partial collection. Review failed reads, missing metadata, field errors and unavailable snapshots. Usable files were retained. |
+| 1 | Fatal error, such as invalid input, a write failure or failed ZIP creation. Check the console and any output directory. |
+
+An **INCOMPLETE** file or missing **Manifest.json** means collection did not
+finalize. A ZIP failure after finalization leaves the original collection intact.
+A file ending in `.zip.partial` is unfinished.
+
+## Options
+
+| Option | Behavior |
+| --- | --- |
+| `-Format JSONL` | Default. UTF-8, one event per line. Good for streaming large logs. |
+| `-Format JSON` | One JSON array per source. An interruption can leave an unclosed array. |
+| `-Format TXT` | Labeled text with the message, event data and XML. Messages can span lines. |
+| `-Format Both` | JSONL and TXT together. |
+| `-NoMessage` | Skip message rendering to reduce work. Preserve event fields and XML. |
+| `-Channel System,Security` | Select exact live channel names. Archive discovery remains independent. |
+| `-SkipArchives` | Omit archive discovery. |
+| `-ArchiveDirectory D:\SavedLogs` | Also read top-level `*.evtx` files from one or more supplied directories. Omit `-SkipArchives`. |
+| `-Compress` | Also create a ZIP alongside the original folder. Allow space for both. ZIP is unencrypted. |
+| `-CaseId`, `-Examiner` | Optional labels stored in the manifest. The executing account is recorded separately. |
+
+## What to check
+
+**EventLogs/** holds exports from [registered channels](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogsession.getlognames?view=netframework-4.8.1)
+including disabled channels with readable retained events. The collector also
+looks for [automatic archives](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-1105)
+matching `Archive-*.evtx` in the default Windows log directory and discovered
+drive-letter EVTX directories. It excludes known active backing files. It does
+not search the entire disk, enable, disable or clear channels, recover deleted
+events, or output EVTX files. Some [analytic and debug channels](https://learn.microsoft.com/en-us/troubleshoot/windows-server/system-management-components/error-when-enabling-analytic-debug-event-log)
+can be inaccessible while running.
+
+Each event carries the provider, computer, channel, event and record IDs, UTC
+time, level, process and thread IDs, message when available, and [event XML](https://learn.microsoft.com/en-us/dotnet/api/system.diagnostics.eventing.reader.eventlogrecord.toxml?view=netframework-4.8.1).
+The ordered EventData array retains unnamed and repeated Data fields. Look in
+Xml for provider-specific UserData. A missing message can reflect absent provider
+resources. FieldError means XML extraction failed and the original XML string
+was retained. Exports are rendered records and cannot preserve EVTX file structure.
+
+**Manifest.json** maps numbered filenames to exact source channels or archive
+paths, status, timing, counts, first and last saved record IDs, errors, sizes
+and SHA-256 hashes. Empty live channels with a reported count of zero have no
+output file. Treat record IDs as source-specific. Forwarded events can identify
+a different machine or channel. Totals include archives and may contain duplicates.
+
+Windows [live queries can include new events](https://learn.microsoft.com/en-us/windows/win32/wes/consuming-events).
+The collector reads oldest first up to the count reported just before opening
+each live channel. If the count is unavailable it checks a 15-minute limit
+between reads. Archives are read to the end. A short read is reported. Rollover
+can change the underlying records even when counts match. Collection times are
+per source and depend on the host clock.
+
+**Snapshots/** contains JSON arrays for processes, TCP and UDP endpoints,
+DNS cache, neighbors, routes, IP addresses, logon sessions, OS and boot data,
+services, scheduled tasks, startup entries, local users and groups, profiles,
+Defender state and detections, firewall profiles and hosts file lines. Snapshots
+are taken sequentially. Check process start times before correlating reused
+process IDs. Missing providers such as Defender are reported individually.
+The EventLogs profile skips these snapshots.
+
+## Verify a transferred folder
+
+Use an independent, trusted copy of the printed manifest digest. Replace the
+folder and hash below. The check covers listed files. It does not detect extra
+files or establish the trustworthiness of the source host.
+
+```powershell
+$root = 'E:\Evidence\HOST-20261219T120000Z-a1b2c3d4'
+$expected = 'paste the separately recorded manifest SHA-256 here'
+$path = Join-Path $root 'Manifest.json'
+if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Manifest digest mismatch'
+}
+$report = Get-Content -Raw -Encoding UTF8 -LiteralPath $path | ConvertFrom-Json
+$files = @($report.Summary) + @($report.Results | ForEach-Object { $_.Files })
+foreach ($file in $files) {
+    $path = Join-Path $root $file.Path
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $file.SHA256) {
+        throw "Digest mismatch for $path"
+    }
+}
+"Verified $($files.Count) files. Collection status was $($report.Status)."
+```
+
+## Validation before field use
+
+Run `.\Test-WindowsTriage.ps1` for synthetic checks. The test intentionally
+produces a partial run and a complete run. Use `.\Test-WindowsTriage.ps1 -WindowsSmoke`
+on an elevated Windows test machine with a nonempty System log to also read the
+real channel, parse the JSONL, compare counts and XML event IDs, and verify hashes.
+This writes a temporary copy of the System events under the current user's temp
+directory and removes the test directory on exit. Use test data.
+
+Before operational deployment, exercise the Full profile on the target workstation
+and server builds, check the restricted channels and confirm results against a
+known static archive. For a saved file, compare the exported record IDs with
+`Get-WinEvent -Path D:\SavedLogs\sample.evtx -Oldest | Select-Object -ExpandProperty RecordId`.
