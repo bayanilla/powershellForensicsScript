@@ -4,7 +4,8 @@
     Collect local Windows incident-response evidence using built-in Windows tools.
 .DESCRIPTION
     Run from an elevated, native Windows PowerShell console. Supply an existing,
-    trusted evidence directory. Each run creates a new folder. Protect the results
+    trusted evidence directory. Each run creates a folder named after the host and
+    UTC time, then a ZIP of it unless -NoCompress is given. Protect the results
     as sensitive data. See README.md for coverage, limitations and validation.
 .EXAMPLE
     .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -CaseId IR-001
@@ -22,6 +23,8 @@ param(
     [string[]]$ArchiveDirectory,
     [switch]$SkipArchives,
     [switch]$NoMessage,
+    [switch]$NoCompress,
+    # Zipping is now the default. -Compress is still accepted for older commands.
     [switch]$Compress
 )
 
@@ -413,9 +416,16 @@ function Invoke-Collection {
         Write-Host ('Destination free space: {0:N2} GiB' -f ($destination.PSDrive.Free / 1GB))
         if ($destination.PSDrive.Free -eq 0) { throw 'No free space on destination drive.' }
     }
-    $runId = [Guid]::NewGuid().ToString('N').Substring(0,8)
-    $folder = '{0}-{1}-{2}' -f [Environment]::MachineName, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), $runId
+    if ($NoCompress -and $Compress) { throw 'Choose either -Compress or -NoCompress.' }
+    # Name the run after the host and UTC start time. Add a counter only if a
+    # run from the same second already exists.
+    $folder = '{0}-{1}' -f [Environment]::MachineName, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')
     $root = Join-Path $destination.FullName $folder
+    $suffix = 1
+    while ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath "$root.zip") -or (Test-Path -LiteralPath "$root.zip.partial")) {
+        $suffix++
+        $root = Join-Path $destination.FullName "$folder-$suffix"
+    }
     if ($root.Length -gt 135) { throw 'Use a shorter evidence path for Windows PowerShell compatibility.' }
     $null = New-Item -ItemType Directory -Path $root
     [IO.File]::WriteAllText((Join-Path $root 'INCOMPLETE'), 'Collection did not finalize.', $utf8)
@@ -458,7 +468,7 @@ function Invoke-Collection {
         if ($result.Kind -in 'Channel','Archive') { $manifest.EventRecords += $result.Records }
     }
     Save-CollectionReport $root $manifest
-    if ($Compress) {
+    if (-not $NoCompress) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $zip = "$root.zip"
         [IO.Compression.ZipFile]::CreateFromDirectory($root, "$zip.partial")

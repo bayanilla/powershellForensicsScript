@@ -38,7 +38,7 @@ function Test-SyntheticCollection {
     $OutputPath = $testDirectory
     $Profile = 'Full'
     $Format = 'Both'
-    $Compress = $true
+    $NoCompress = $false
     $testMessage = "First `"line`"`r`nsecond $([char]0x03A9)"
     $sampleXml = '<Event xmlns="urn:sample"><EventData><Data Name="x">one</Data><Data Name="x">two</Data><Data>3 &amp; 4</Data></EventData></Event>'
     function Get-CollectorIdentity { 'Test operator' }
@@ -146,11 +146,15 @@ function Test-SyntheticCollection {
     Assert-True $failed 'output error must be fatal'
     $Format = 'JSONL'
     $Profile = 'EventLogs'
-    $Compress = $false
+    $NoCompress = $true
     function Get-EventSources { $spec }
     $code = Invoke-Collection
     Assert-True ($code -is [int] -and $code -eq 0) 'complete exit code'
-    Assert-True (@(Get-ChildItem -LiteralPath $OutputPath -Directory).Count -eq 2) 'unique output'
+    $runs = @(Get-ChildItem -LiteralPath $OutputPath -Directory | Sort-Object Name)
+    Assert-True ($runs.Count -eq 2) 'unique output'
+    $pattern = '^{0}-\d{{8}}T\d{{6}}Z(-\d+)?$' -f [regex]::Escape([Environment]::MachineName)
+    Assert-True (@($runs | Where-Object { $_.Name -match $pattern }).Count -eq 2) 'host and UTC time name'
+    Assert-True (-not (Test-Path -LiteralPath "$($runs[-1].FullName).zip")) 'NoCompress skips ZIP'
 }
 
 function Test-WindowsChannel {

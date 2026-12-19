@@ -36,9 +36,12 @@ For **system snapshots followed by all event logs**, use the default Full profil
 .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -CaseId IR-001 -Examiner 'Analyst 1'
 ```
 
-Each run creates a fresh host and UTC timestamp directory. Record the printed
-manifest SHA-256 separately in the case notes. Check the exit code immediately
-and review **Summary.html** offline. The script does not upload results.
+Each run creates a folder named after the host and UTC start time, such as
+`WS-0142-20261219T184500Z`, and then a ZIP of it with the same name, such as
+`WS-0142-20261219T184500Z.zip`. If a run from the same second already exists, a
+counter such as `-2` is added. The case ID is stored in the manifest, not the name.
+Record the printed manifest and ZIP SHA-256 values separately in the case
+notes. Check the exit code immediately and review **Summary.html** offline. The script does not upload results.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -62,7 +65,7 @@ A file ending in `.zip.partial` is unfinished.
 | `-Channel System,Security` | Select exact live channel names. Archive discovery remains independent. |
 | `-SkipArchives` | Omit archive discovery. |
 | `-ArchiveDirectory D:\SavedLogs` | Also read top-level `*.evtx` files from one or more supplied directories. Omit `-SkipArchives`. |
-| `-Compress` | Also create a ZIP alongside the original folder. Allow space for both. ZIP is unencrypted. |
+| `-NoCompress` | Skip the ZIP. By default a ZIP is created next to the folder after collection finishes. Allow space for both. The ZIP is unencrypted. `-Compress` is still accepted and does nothing extra. |
 | `-CaseId`, `-Examiner` | Optional labels stored in the manifest. The executing account is recorded separately. |
 
 ## What to check
@@ -113,7 +116,7 @@ folder and hash below. The check covers listed files. It does not detect extra
 files or establish the trustworthiness of the source host.
 
 ```powershell
-$root = 'E:\Evidence\HOST-20261219T120000Z-a1b2c3d4'
+$root = 'E:\Evidence\HOST-20261219T120000Z'
 $expected = 'paste the separately recorded manifest SHA-256 here'
 $path = Join-Path $root 'Manifest.json'
 if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {
