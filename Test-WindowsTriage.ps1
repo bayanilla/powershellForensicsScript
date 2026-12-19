@@ -47,6 +47,8 @@ function Test-SyntheticCollection {
             Processes = { [pscustomobject]@{Name='one'} }
             Empty = {}
             Absent = { throw 'Unsupported' }
+            Mixed = { [pscustomobject]@{Name='a'}; Write-Error 'One bad item'; [pscustomobject]@{Name='b'} }
+            OnlyErrors = { Write-Error 'No access' }
         }
     }
     function Get-EventSources {
@@ -90,7 +92,7 @@ function Test-SyntheticCollection {
     }
 
     $code = Invoke-Collection
-    Assert-True ($code -eq 2) 'partial exit code'
+    Assert-True ($code -is [int] -and $code -eq 2) 'partial exit code'
     $root = (Get-ChildItem -LiteralPath $OutputPath -Directory | Select-Object -First 1).FullName
     $report = Get-Content -Raw -LiteralPath (Join-Path $root Manifest.json) -Encoding UTF8 | ConvertFrom-Json
     Assert-True ($report.Status -eq 'Partial') 'partial report'
@@ -101,6 +103,9 @@ function Test-SyntheticCollection {
     foreach ($item in $report.Results) { $byName[$item.Source] = $item }
     Assert-True ($byName.Absent.Status -eq 'Failed') 'unsupported snapshot'
     Assert-True ($byName.Processes.Records -eq 1) 'single snapshot'
+    Assert-True ($byName.Mixed.Status -eq 'Partial' -and $byName.Mixed.Records -eq 2 -and $byName.Mixed.ErrorCount -eq 1) 'snapshot keeps rows after an item error'
+    Assert-True ($byName.Mixed.Error -match 'One bad item') 'snapshot item error recorded'
+    Assert-True ($byName.OnlyErrors.Status -eq 'Failed' -and -not $byName.OnlyErrors.Files) 'snapshot with only errors'
     Assert-True ($byName.Empty.Status -eq 'Empty' -and $byName.Empty.FinishedUTC) 'empty channel'
     Assert-True ($byName.Denied.Status -eq 'Denied') 'access denied'
     Assert-True ($byName.Broken.Status -eq 'Partial' -and $byName.Broken.Records -eq 1) 'interrupted source'
@@ -144,7 +149,7 @@ function Test-SyntheticCollection {
     $Compress = $false
     function Get-EventSources { $spec }
     $code = Invoke-Collection
-    Assert-True ($code -eq 0) 'complete exit code'
+    Assert-True ($code -is [int] -and $code -eq 0) 'complete exit code'
     Assert-True (@(Get-ChildItem -LiteralPath $OutputPath -Directory).Count -eq 2) 'unique output'
 }
 

@@ -102,6 +102,8 @@ services, scheduled tasks, startup entries, local users and groups, profiles,
 Defender state and detections, firewall profiles and hosts file lines. Snapshots
 are taken sequentially. Check process start times before correlating reused
 process IDs. Missing providers such as Defender are reported individually.
+If some items in a snapshot fail, the rows that were read are kept and the
+snapshot is marked Partial with an error count. Logon sessions list their accounts.
 The EventLogs profile skips these snapshots.
 
 ## Verify a transferred folder

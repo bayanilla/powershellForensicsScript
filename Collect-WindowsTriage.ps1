@@ -277,7 +277,15 @@ function Get-SnapshotPlan {
         Routes = { Get-NetRoute | Select-Object InterfaceIndex, DestinationPrefix, NextHop, RouteMetric }
         Addresses = { Get-NetIPAddress | Select-Object InterfaceIndex, InterfaceAlias, IPAddress, PrefixLength }
         Sessions = {
+            # Win32_LogonSession has no account name. Join it to Win32_LoggedOnUser.
+            $accounts = @{}
+            foreach ($link in @(Get-CimInstance Win32_LoggedOnUser)) {
+                $id = [string]$link.Dependent.LogonId
+                if (-not $accounts.ContainsKey($id)) { $accounts[$id] = [Collections.Generic.List[string]]::new() }
+                $accounts[$id].Add(('{0}\{1}' -f $link.Antecedent.Domain, $link.Antecedent.Name))
+            }
             Get-CimInstance Win32_LogonSession | Select-Object LogonId, LogonType, AuthenticationPackage,
+                @{n='Accounts';e={ $id = [string]$_.LogonId; if ($accounts.ContainsKey($id)) { $accounts[$id] -join '; ' } }},
                 @{n='StartedUTC';e={ if ($_.StartTime) { $_.StartTime.ToUniversalTime().ToString('o') } }}
         }
         OperatingSystem = {
@@ -305,17 +313,40 @@ function Get-SnapshotPlan {
             Get-MpThreatDetection | Select-Object ThreatID, Resources, ActionSuccess, ProcessName,
                 @{n='DetectedUTC';e={ if ($_.InitialDetectionTime) { $_.InitialDetectionTime.ToUniversalTime().ToString('o') } }}
         }
-        FirewallProfiles = { Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction, LogFileName }
-        Hosts = { Get-Content -LiteralPath (Join-Path $env:SystemRoot 'System32\drivers\etc\hosts') }
+        FirewallProfiles = {
+            # Windows PowerShell 5.1 writes enums as numbers. Keep their names.
+            Get-NetFirewallProfile | Select-Object Name, @{n='Enabled';e={[string]$_.Enabled}},
+                @{n='DefaultInboundAction';e={[string]$_.DefaultInboundAction}},
+                @{n='DefaultOutboundAction';e={[string]$_.DefaultOutboundAction}}, LogFileName
+        }
+        # Get-Content adds PSPath, PSDrive and other properties that 5.1 would serialize.
+        Hosts = { [IO.File]::ReadAllLines((Join-Path $env:SystemRoot 'System32\drivers\etc\hosts')) }
     }
 }
 
 function Export-Snapshot($Root, $Name, [scriptblock]$Collect) {
     $result = New-SourceResult 'Snapshot' $Name
+    $result.ErrorCount = 0
     try {
-        $values = @(& $Collect)
+        # Keep the rows that were read when individual items fail, and record
+        # the errors. A terminating error still fails the whole snapshot.
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $Collect 2>&1)
+        $ErrorActionPreference = 'Stop'
+        $errors = @($output | Where-Object { $_ -is [Management.Automation.ErrorRecord] })
+        $values = @($output | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
+        if ($errors.Count) {
+            $result.ErrorCount = $errors.Count
+            $result.Error = (@($errors | ForEach-Object { $_.Exception.Message } | Select-Object -Unique -First 5)) -join ' / '
+        }
+        if ($errors.Count -and -not $values.Count) {
+            $result.Status = 'Failed'
+            $result.FinishedUTC = Get-UtcTimestamp
+            return $result
+        }
         $content = ConvertTo-Json -InputObject $values -Depth 6
     } catch {
+        $ErrorActionPreference = 'Stop'
         $result.Status = 'Failed'
         $result.Error = $_.Exception.Message
         $result.FinishedUTC = Get-UtcTimestamp
@@ -325,7 +356,7 @@ function Export-Snapshot($Root, $Name, [scriptblock]$Collect) {
     [IO.File]::WriteAllText((Join-Path $Root $path), $content, $utf8)
     $result.Files = @(Get-EvidenceFile $Root $path)
     $result.Records = $values.Count
-    $result.Status = if ($values.Count) { 'Collected' } else { 'Empty' }
+    $result.Status = if ($errors.Count) { 'Partial' } elseif ($values.Count) { 'Collected' } else { 'Empty' }
     $result.FinishedUTC = Get-UtcTimestamp
     return $result
 }
