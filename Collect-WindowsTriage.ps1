@@ -141,7 +141,7 @@ function Convert-EventRecord($Record) {
         # Provider resources may be missing, especially for forwarded events.
         try { $message = $Record.FormatDescription() } catch { $message = $null }
     }
-    $time = $Record.TimeCreated
+    $timeCreatedUTC = ConvertTo-UtcText $Record.TimeCreated
     $xml = $Record.ToXml()
     # Preserve order, duplicate names and unnamed fields. Custom UserData and
     # other provider payloads remain available in the full XML.
@@ -159,7 +159,7 @@ function Convert-EventRecord($Record) {
         $fieldError = $_.Exception.Message
     }
     [ordered]@{
-        TimeCreatedUTC = if ($null -ne $time) { $time.ToUniversalTime().ToString('o') }
+        TimeCreatedUTC = $timeCreatedUTC
         Computer = $Record.MachineName; Channel = $Record.LogName
         Provider = $Record.ProviderName; EventID = $Record.Id; RecordID = $Record.RecordId
         Level = $Record.Level; ProcessID = $Record.ProcessId; ThreadID = $Record.ThreadId
@@ -804,9 +804,11 @@ function Invoke-Collection {
     if ($NoCompress -and $Compress) { throw 'Choose either -Compress or -NoCompress.' }
     if ($ShadowCopy -and $Profile -ne 'Full') { throw '-ShadowCopy needs the Full profile.' }
     $certificate = $null
+    $thumbprint = $null
     if ($EncryptToCertificate) {
         if ($NoCompress) { throw 'Encryption applies to the ZIP. Remove -NoCompress.' }
         $certificate = Get-EncryptionCertificate $EncryptToCertificate
+        $thumbprint = $certificate.Thumbprint
     }
     # Name the run after the host and UTC start time. Add a counter only if a
     # run from the same second already exists.
@@ -830,7 +832,7 @@ function Invoke-Collection {
         Profile = $Profile; Format = $Format; IncludeMessages = -not $NoMessage
         RequestedChannels = $Channel; ScanArchives = -not $SkipArchives; ExtraArchiveDirectories = $ArchiveDirectory
         NativeEvtx = -not $NoEvtx; ShadowCopy = [bool]$ShadowCopy
-        EncryptedTo = if ($certificate) { $certificate.Thumbprint }
+        EncryptedTo = $thumbprint
         Results = [Collections.Generic.List[object]]::new()
     }
     if ($Profile -eq 'Full') {
