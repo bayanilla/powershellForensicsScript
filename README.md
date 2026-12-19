@@ -31,11 +31,15 @@ $LASTEXITCODE
 
 For **all registered channels and automatic archives**, run one of these.
 
-```powershell
-# One JSON object per line, one file per source
-.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs
+One JSON object per line, one file per source:
 
-# Human-readable text
+```powershell
+.\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs
+```
+
+Human-readable text:
+
+```powershell
 .\Collect-WindowsTriage.ps1 -OutputPath E:\Evidence -Profile EventLogs -Format TXT
 ```
 
